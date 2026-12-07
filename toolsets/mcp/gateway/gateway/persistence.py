@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 from contextlib import contextmanager
+from typing import Any, NoReturn, SupportsIndex
 
 import psycopg
 
@@ -36,6 +37,21 @@ class PostgresConfirmStore:
 
     def __repr__(self):
         return "<PostgresConfirmStore>"
+
+    def __getstate__(self) -> NoReturn:
+        raise TypeError("confirmation_store_serialization_forbidden")
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("confirmation_store_serialization_forbidden")
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        raise TypeError("confirmation_store_serialization_forbidden")
+
+    def __copy__(self) -> NoReturn:
+        raise TypeError("confirmation_store_serialization_forbidden")
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> NoReturn:
+        raise TypeError("confirmation_store_serialization_forbidden")
 
     @contextmanager
     def _transaction(self, member: str):
