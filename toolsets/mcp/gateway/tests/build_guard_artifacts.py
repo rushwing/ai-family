@@ -116,7 +116,7 @@ def main():
             if audit_run.returncode:
                 raise RuntimeError("installed_audit_smoke_failed")
             audit_result = json.loads(audit_run.stdout)
-            if audit_result["checks"] != 25 or audit_result["dispatch_enabled"] is not False:
+            if audit_result["checks"] != 56 or audit_result["dispatch_enabled"] is not False:
                 raise RuntimeError("incomplete_installed_audit_evidence")
             audit_results.append({"wheel_set": kind, "optimized": optimized, **audit_result})
     report = {

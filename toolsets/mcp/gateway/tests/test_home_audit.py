@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import pickle
 import subprocess
 import sys
 import time
@@ -157,7 +159,7 @@ def test_member_scope_even_for_admin(pg_dsn, store, signed_identity, role):
         signed_identity(family_member_id="other-" + member), request(), phase="execution"
     )
     for attempt in (a, b):
-        store.record(attempt, outcome="denied", reason="rejected")
+        store.record(attempt, outcome="denied", reason="rejected", http_status=403)
     assert [r["attempt_id"] for r in store.recent(token)] == [str(a.attempt_id)]
     with pytest.raises(AuditDenied):
         store.recent(token, oversight=True)
@@ -173,10 +175,11 @@ def test_oversight_requires_explicit_exact_approval(pg_dsn, signed_identity, app
         approve_oversight=lambda c: approved,
     )
     attempt = store.attempt(None, {}, phase="execution")
-    store.record(attempt, outcome="denied", reason="rejected")
+    store.record(attempt, outcome="denied", reason="rejected", http_status=403)
     if approved is True:
         found = store.recent(signed_identity(role="admin"), oversight=True, limit=100)
         assert any(r["attempt_id"] == str(attempt.attempt_id) for r in found)
+        assert all("family_member_id" not in row for row in found)
     else:
         with pytest.raises(AuditDenied):
             store.recent(signed_identity(role="admin"), oversight=True)
@@ -206,7 +209,7 @@ def test_rls_cross_member_insert_default_scope_and_migration_preserves_rows(
     signed_identity,
 ):
     attempt = store.attempt(signed_identity(), request(), phase="execution")
-    event_id = store.record(attempt, outcome="denied", reason="rejected")
+    event_id = store.record(attempt, outcome="denied", reason="rejected", http_status=403)
     root = Path(__file__).resolve().parents[4]
     with psycopg.connect(pg_dsn) as conn:
         assert conn.execute(
@@ -273,6 +276,157 @@ def test_http_attempts_record_actual_outcome(pg_dsn, store, signed_identity, rou
     assert calls == []
 
 
+@pytest.mark.parametrize("route", ["tools", "confirmations"])
+@pytest.mark.parametrize(
+    "method", ["GET", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
+)
+@pytest.mark.parametrize("authenticated", [False, True])
+def test_non_post_attempts_record_405(pg_dsn, store, signed_identity, route, method, authenticated):
+    calls = []
+    token = signed_identity(family_member_id="method-" + uuid.uuid4().hex)
+    app = client(pg_dsn, store, calls)
+    with psycopg.connect(pg_dsn) as conn:
+        before = conn.execute("SELECT count(*) FROM audit.home_action_event").fetchone()[0]
+    response = app.request(
+        method, f"/{route}/{HOME_ACTION_TOOL}",
+        headers=headers(token) if authenticated else {},
+    )
+    assert response.status_code == 405
+    with psycopg.connect(pg_dsn) as conn:
+        after = conn.execute("SELECT count(*) FROM audit.home_action_event").fetchone()[0]
+        attempt_id, member, phase = conn.execute(
+            "SELECT attempt_id,family_member_id,phase FROM audit.home_action_event "
+            "ORDER BY at DESC LIMIT 1"
+        ).fetchone()
+    assert after == before + 2
+    assert (member is not None) is authenticated
+    assert phase == ("execution" if route == "tools" else "confirmation")
+    assert rows(pg_dsn, attempt_id) == [
+        ("started", "started", None), ("denied", "rejected", 405),
+    ]
+    assert calls == []
+
+
+@pytest.mark.parametrize("phase", ["confirmation", "execution", "task"])
+@pytest.mark.parametrize(
+    "outcome,reason,status",
+    [("started", "started", None), ("allowed", "accepted", 200),
+     ("denied", "rejected", 405), ("unavailable", "boundary_unavailable", 503),
+     ("unavailable", "interrupted", 503)],
+)
+def test_phase_status_contract_in_python_and_postgres(
+    pg_dsn, store, phase, outcome, reason, status,
+):
+    attempt = store.attempt(None, {}, phase=phase)
+    required = phase != "task" and outcome != "started"
+    if required:
+        with pytest.raises(ValueError, match="^invalid_audit_event$"):
+            store.record(attempt, outcome=outcome, reason=reason)
+    else:
+        store.record(attempt, outcome=outcome, reason=reason)
+    # Raw application-role INSERT must obey the same contract, bypassing Python.
+    with store._transaction(None) as conn:
+        statement = (
+            "INSERT INTO audit.home_action_event "
+            "(event_id,attempt_id,key_id,phase,outcome,reason,duration_ms) "
+            "VALUES (%s,%s,'v1',%s,%s,%s,0)"
+        )
+        values = (uuid.uuid4(), attempt.attempt_id, phase, outcome, reason)
+        if required:
+            with pytest.raises(psycopg.errors.CheckViolation) as error:
+                conn.execute(statement, values)
+            assert error.value.diag.constraint_name == "home_action_http_terminal_status"
+            conn.rollback()
+        else:
+            conn.execute(statement, values)
+    if status is not None:
+        store.record(attempt, outcome=outcome, reason=reason, http_status=status)
+        assert rows(pg_dsn, attempt.attempt_id)[-1] == (outcome, reason, status)
+
+
+def test_upgrade_preserves_legacy_null_status_and_enforces_new_rows(pg_dsn, store):
+    migration = Path(__file__).resolve().parents[4] / "data/migrations/0007_home_action_audit.sql"
+    event_id = uuid.uuid4()
+    with psycopg.connect(pg_dsn) as conn:
+        conn.execute(
+            "ALTER TABLE audit.home_action_event DROP CONSTRAINT home_action_http_terminal_status"
+        )
+        conn.execute(
+            "INSERT INTO audit.home_action_event "
+            "(event_id,attempt_id,key_id,phase,outcome,reason,duration_ms) "
+            "VALUES (%s,%s,'v1','execution','denied','rejected',0)",
+            (event_id, uuid.uuid4()),
+        )
+        for _ in range(2):
+            conn.execute(migration.read_text())
+        assert conn.execute(
+            "SELECT http_status FROM audit.home_action_event WHERE event_id=%s", (event_id,)
+        ).fetchone() == (None,)
+        assert conn.execute(
+            "SELECT convalidated FROM pg_constraint "
+            "WHERE conrelid='audit.home_action_event'::regclass "
+            "AND conname='home_action_http_terminal_status'"
+        ).fetchone() == (False,)
+    with store._transaction(None) as conn:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "INSERT INTO audit.home_action_event "
+                "(event_id,attempt_id,key_id,phase,outcome,reason,duration_ms) "
+                "VALUES (%s,%s,'v1','execution','denied','rejected',0)",
+                (uuid.uuid4(), uuid.uuid4()),
+            )
+        conn.rollback()
+
+
+@pytest.mark.parametrize("kind", ["audit", "confirmation"])
+@pytest.mark.parametrize("operation", ["copy", "deepcopy", "state", "reduce", "reduce_ex"])
+def test_private_stores_reject_copy_and_state(kind, operation):
+    store = (
+        PostgresHomeAudit("private-dsn", key=KEY, key_id="v1")
+        if kind == "audit" else PostgresConfirmStore("private-dsn")
+    )
+    operations = {
+        "copy": lambda: copy.copy(store),
+        "deepcopy": lambda: copy.deepcopy(store),
+        "state": store.__getstate__,
+        "reduce": store.__reduce__,
+        "reduce_ex": lambda: store.__reduce_ex__(pickle.HIGHEST_PROTOCOL),
+    }
+    expected = "audit" if kind == "audit" else "confirmation"
+    with pytest.raises(TypeError, match=f"^{expected}_store_serialization_forbidden$"):
+        operations[operation]()
+
+
+@pytest.mark.parametrize("kind", ["audit", "confirmation"])
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_private_stores_reject_every_pickle_protocol(kind, protocol):
+    store = (
+        PostgresHomeAudit("private-dsn", key=KEY, key_id="v1")
+        if kind == "audit" else PostgresConfirmStore("private-dsn")
+    )
+    expected = "audit" if kind == "audit" else "confirmation"
+    with pytest.raises(TypeError, match=f"^{expected}_store_serialization_forbidden$"):
+        pickle.dumps(store, protocol=protocol)
+
+
+def test_audit_composition_requires_exact_store_type():
+    class Subclass(PostgresHomeAudit):
+        pass
+
+    with pytest.raises(ValueError, match="^durable_home_audit_required$"):
+        create_app(home_audit=Subclass("private-dsn", key=KEY, key_id="v1"))
+
+
+def test_other_paths_do_not_create_home_evidence(pg_dsn, store):
+    app = client(pg_dsn, store, [])
+    with psycopg.connect(pg_dsn) as conn:
+        before = conn.execute("SELECT count(*) FROM audit.home_action_event").fetchone()[0]
+    assert app.get(f"/tools/{HOME_ACTION_TOOL}.extra").status_code == 405
+    assert app.post("/unrelated", json={}).status_code == 404
+    with psycopg.connect(pg_dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM audit.home_action_event").fetchone()[0] == before
+
+
 def install_reject_trigger(dsn, *, terminal_only=False):
     with psycopg.connect(dsn) as conn:
         conn.execute(
@@ -295,6 +449,18 @@ def drop_reject_trigger(dsn):
 @pytest.mark.parametrize("route", ["tools", "confirmations"])
 @pytest.mark.parametrize("failure", ["database", "permission", "insert"])
 def test_audit_failure_prevents_all_delegation(pg_dsn, store, signed_identity, route, failure):
+    assert_audit_failure_prevents_delegation(pg_dsn, store, signed_identity, route, failure, "POST")
+
+
+@pytest.mark.parametrize("route", ["tools", "confirmations"])
+@pytest.mark.parametrize("failure", ["database", "permission", "insert"])
+def test_non_post_audit_failure_prevents_delegation(pg_dsn, store, signed_identity, route, failure):
+    assert_audit_failure_prevents_delegation(pg_dsn, store, signed_identity, route, failure, "GET")
+
+
+def assert_audit_failure_prevents_delegation(
+    pg_dsn, store, signed_identity, route, failure, method,
+):
     calls, policy = [], []
     tool = home_handler(pg_dsn, calls, policy=lambda c, p: policy.append(True) or True)
     if failure == "database":
@@ -316,8 +482,9 @@ def test_audit_failure_prevents_all_delegation(pg_dsn, store, signed_identity, r
             )
         )
         token, params = signed_identity(), {"home_id": "home-fixture"}
-        response = app.post(
-            f"/{route}/{HOME_ACTION_TOOL}", json=params, headers=proof_headers(token, params)
+        response = app.request(
+            method, f"/{route}/{HOME_ACTION_TOOL}",
+            json=params, headers=proof_headers(token, params),
         )
         assert response.status_code == 503 and response.json() == {"error": "audit_unavailable"}
         assert calls == policy == []
@@ -434,12 +601,15 @@ def test_invalid_configuration(change):
 def test_invalid_record_vocabulary(store, signed_identity, change):
     attempt = store.attempt(signed_identity(), request(), phase="execution")
     with pytest.raises(ValueError, match="^invalid_audit_event$"):
-        store.record(attempt, **({"outcome": "denied", "reason": "rejected"} | change))
+        store.record(
+            attempt, **({"outcome": "denied", "reason": "rejected", "http_status": 403} | change)
+        )
     with pytest.raises(ValueError):
         store.record(
             replace(attempt, references=("raw-private-data",) * 8),
             outcome="denied",
             reason="rejected",
+            http_status=403,
         )
 
 
@@ -488,7 +658,10 @@ def test_missing_schema_fails_closed_and_recovers(pg_dsn, store, signed_identity
     finally:
         with psycopg.connect(pg_dsn) as conn:
             conn.execute("ALTER TABLE audit.hidden_audit_fixture RENAME TO home_action_event")
-    store.record(store.attempt(None, {}, phase="execution"), outcome="denied", reason="rejected")
+    store.record(
+        store.attempt(None, {}, phase="execution"),
+        outcome="denied", reason="rejected", http_status=403,
+    )
 
 
 def test_reader_database_and_approval_errors_are_fixed(pg_dsn, signed_identity):

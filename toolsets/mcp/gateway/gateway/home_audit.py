@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn, SupportsIndex
 
 import psycopg
 from psycopg.rows import dict_row
@@ -82,6 +82,21 @@ class PostgresHomeAudit:
 
     def __repr__(self) -> str:
         return "<PostgresHomeAudit>"
+
+    def __getstate__(self) -> NoReturn:
+        raise TypeError("audit_store_serialization_forbidden")
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("audit_store_serialization_forbidden")
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        raise TypeError("audit_store_serialization_forbidden")
+
+    def __copy__(self) -> NoReturn:
+        raise TypeError("audit_store_serialization_forbidden")
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> NoReturn:
+        raise TypeError("audit_store_serialization_forbidden")
 
     def _reference(self, kind: str, value: object, member: str | None) -> str | None:
         if type(value) is not str or not value.strip() or len(value) > 256:
@@ -186,6 +201,7 @@ class PostgresHomeAudit:
                 and (type(http_status) is not int or not 100 <= http_status <= 599)
             )
             or (outcome == "started" and http_status is not None)
+            or (attempt.phase != "task" and outcome != "started" and http_status is None)
         ):
             raise ValueError("invalid_audit_event")
         event_id = uuid.uuid4()
@@ -214,7 +230,11 @@ class PostgresHomeAudit:
     def recent(
         self, bearer: str | None, *, limit: int = 50, oversight: bool = False
     ) -> list[dict[str, Any]]:
-        """Original JWT only; admin never implies unapproved cross-member access."""
+        """Verified, pseudonymous reads, including explicitly approved oversight.
+
+        Neither projection exposes family_member_id. Oversight permits correlation
+        across rows, not direct member attribution; admin alone grants no access.
+        """
         if type(limit) is not int or not 1 <= limit <= 100 or type(oversight) is not bool:
             raise ValueError("invalid_audit_read")
         try:

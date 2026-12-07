@@ -68,7 +68,7 @@ def create_app(
     audit: deque[dict[str, Any]] = deque(maxlen=1_000)
 
     if home_audit is not None:
-        if not isinstance(home_audit, PostgresHomeAudit):
+        if type(home_audit) is not PostgresHomeAudit:
             raise ValueError("durable_home_audit_required")
 
         @app.middleware("http")
@@ -78,7 +78,7 @@ def create_app(
                 f"/confirmations/{HOME_ACTION_TOOL}": "confirmation",
             }
             phase = paths.get(request.url.path)
-            if phase is None or request.method != "POST":
+            if phase is None:
                 return await call_next(request)
             start = time.monotonic()
             raw = await request.body()

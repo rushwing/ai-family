@@ -21,11 +21,27 @@ CREATE TABLE IF NOT EXISTS audit.home_action_event (
   task_ref text CHECK (task_ref ~ '^[0-9a-f]{64}$'),
   trace_ref text CHECK (trace_ref ~ '^[0-9a-f]{64}$'),
   idempotency_ref text CHECK (idempotency_ref ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT home_action_http_terminal_status CHECK
+    (phase = 'task' OR outcome = 'started' OR http_status IS NOT NULL),
   CHECK ((outcome = 'started' AND reason = 'started' AND http_status IS NULL)
     OR (outcome = 'allowed' AND reason = 'accepted')
     OR (outcome = 'denied' AND reason = 'rejected')
     OR (outcome = 'unavailable' AND reason IN ('boundary_unavailable', 'interrupted')))
 );
+-- Upgrade an earlier draft table without inventing status or rewriting evidence.
+-- NOT VALID preserves legacy rows; PostgreSQL still checks every new row.
+-- Fresh tables receive the validated constraint above.
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'audit.home_action_event'::regclass
+      AND conname = 'home_action_http_terminal_status'
+  ) THEN
+    ALTER TABLE audit.home_action_event ADD CONSTRAINT home_action_http_terminal_status
+      CHECK (phase = 'task' OR outcome = 'started' OR http_status IS NOT NULL) NOT VALID;
+  END IF;
+END $$;
 ALTER TABLE audit.home_action_event ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit.home_action_event FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS home_audit_insert ON audit.home_action_event;

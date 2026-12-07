@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import pickle
 import sys
 import time
 import uuid
@@ -23,6 +25,7 @@ def check():
     import gateway.home_audit as runtime
     from gateway.app import create_app
     from gateway.home_audit import AuditDenied, PostgresHomeAudit
+    from gateway.persistence import PostgresConfirmStore
     from gateway.tools import HOME_ACTION_TOOL
 
     values = json.load(sys.stdin)
@@ -71,6 +74,28 @@ def check():
         key = b"fictional-audit-key-with-at-least-32-bytes"
         store = PostgresHomeAudit(dsn, key=key, key_id="fixture-v1")
         require(repr(store) == "<PostgresHomeAudit>")
+        for private_store in (store, PostgresConfirmStore(dsn)):
+            operations = [copy.copy, copy.deepcopy] + [
+                lambda value, protocol=protocol: pickle.dumps(value, protocol=protocol)
+                for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+            ]
+            for operation in operations:
+                rejected = False
+                try:
+                    operation(private_store)
+                except TypeError:
+                    rejected = True
+                require(rejected)
+
+        class Subclass(PostgresHomeAudit):
+            pass
+
+        rejected = False
+        try:
+            create_app(home_audit=Subclass(dsn, key=key, key_id="fixture-v1"))
+        except ValueError:
+            rejected = True
+        require(rejected)
         params = {
             "home_id": "private-home",
             "device_id": "private-device",
@@ -100,6 +125,10 @@ def check():
             approve_oversight=lambda claims: True,
         )
         require(len(oversight.recent(token("B", "admin"), oversight=True)) == 2)
+        require(all(
+            "family_member_id" not in row
+            for row in oversight.recent(token("B", "admin"), oversight=True)
+        ))
         denied = False
         try:
             oversight.recent(token(role="kid"), oversight=True)
@@ -132,6 +161,42 @@ def check():
         )
         require(response.status_code == 503)
         require(store.recent(token(), limit=1)[0]["outcome"] == "unavailable")
+        for route in ("tools", "confirmations"):
+            for method in ("GET", "PUT"):
+                response = app.request(
+                    method, f"/{route}/{HOME_ACTION_TOOL}",
+                    headers={"authorization": "Bearer " + token()},
+                )
+                require(response.status_code == 405)
+                terminal = store.recent(token(), limit=1)[0]
+                with psycopg.connect(dsn) as conn:
+                    evidence = conn.execute(
+                        "SELECT outcome,http_status FROM audit.home_action_event "
+                        "WHERE attempt_id=%s ORDER BY at,event_id", (terminal["attempt_id"],)
+                    ).fetchall()
+                require(evidence == [("started", None), ("denied", 405)])
+        for phase in ("confirmation", "execution"):
+            rejected = False
+            try:
+                store.record(store.attempt(None, {}, phase=phase),
+                             outcome="denied", reason="rejected")
+            except ValueError:
+                rejected = True
+            require(rejected)
+            with psycopg.connect(dsn) as conn:
+                conn.execute("SET LOCAL ROLE aifam_app")
+                rejected = False
+                try:
+                    conn.execute(
+                        "INSERT INTO audit.home_action_event "
+                        "(event_id,attempt_id,key_id,phase,outcome,reason,duration_ms) "
+                        "VALUES (%s,%s,'v1',%s,'denied','rejected',0)",
+                        (uuid.uuid4(), uuid.uuid4(), phase),
+                    )
+                except psycopg.errors.CheckViolation:
+                    rejected = True
+                conn.rollback()
+                require(rejected)
         broken = PostgresHomeAudit(
             "host=/tmp/req040-no-database dbname=private_fixture", key=key, key_id="fixture-v1"
         )
@@ -143,6 +208,11 @@ def check():
         with psycopg.connect(dsn) as conn:
             migration = root / "data/migrations/0007_home_action_audit.sql"
             conn.execute(migration.read_text())
+            require(conn.execute(
+                "SELECT convalidated FROM pg_constraint "
+                "WHERE conrelid='audit.home_action_event'::regclass "
+                "AND conname='home_action_http_terminal_status'"
+            ).fetchone() == (True,))
             require(
                 conn.execute(
                     "SELECT count(*) FROM audit.home_action_event WHERE attempt_id=%s",

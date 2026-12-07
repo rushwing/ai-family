@@ -197,7 +197,13 @@ are omitted. Request references describe submitted values, never verified target
 existence or permission. Task IDs can come only from trusted internal code;
 request-body task_id is ignored.
 
-For exact home execution and confirmation POST routes, configured audit commits
+Both the audit store and PostgreSQL confirmation store reject pickle (all
+protocols), state export, shallow copy and deep copy with fixed errors. These
+objects hold private server credentials and must remain inside trusted runtime
+composition. Audit injection requires the exact PostgresHomeAudit type.
+
+For every HTTP method at the exact home execution and confirmation paths,
+configured audit commits
 `started` before route delegation, then appends `allowed`, `denied` or
 `unavailable` from the actual boundary result with elapsed duration and DB time.
 Audit DB/schema/permission/timeout failure returns fixed 503 `audit_unavailable`
@@ -205,14 +211,24 @@ with no fallback. A terminal-write failure preserves started evidence and
 returns 503; it may follow a committed confirmation issuance. The proof/nonce
 is not restored and a hidden confirmation token is not reused automatically.
 A lone started row is interrupted/unknown, never successful completion.
+Unsupported methods retain the route's 405 result and append denied evidence;
+audit failure still returns 503 before route delegation. HTTP-phase terminal
+records require status 100–599 in Python and PostgreSQL; task records may omit
+HTTP status, and started records must omit it. Fresh tables have a validated
+constraint. Upgrading an earlier draft table adds the constraint NOT VALID to
+preserve historical rows with missing status while enforcing all new inserts.
+Do not infer or backfill an unknown historical HTTP result.
 
 `home_audit.recent(original_bearer, limit=50)` re-verifies RS256 and reads only
 that member's rows, even for admin. Limit is 1–100. Anonymous evidence is only
 visible through approved oversight. Oversight additionally requires configured
 `oversight_dsn`, `approve_oversight(verified_claims) is True`, and adult/admin;
 the connection assumes the existing SELECT-only `aifam_audit_reader` role.
-That approved role can inspect the whole home ledger, matching existing platform
-parent oversight. No public HTTP audit-read route is added; `/audit/recent`
+The callable returns pseudonymous oversight: both member and oversight projections
+omit family_member_id and expose only HMAC references for correlation, not direct
+member attribution. The database role can inspect the whole home ledger, including
+the raw member column needed for RLS; restrict that DSN to trusted composition.
+No public HTTP audit-read route is added; `/audit/recent`
 still serves the transient Goal/shared buffer and does not query this ledger.
 All app/kid/oversight roles lack UPDATE/DELETE/TRUNCATE on the home table.
 
