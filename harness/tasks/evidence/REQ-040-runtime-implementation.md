@@ -1,5 +1,10 @@
 # REQ-040 implementation handoff
 
+Current revision: the [2026-12-07 review-fix record](REQ-040-review-fixes.md)
+supersedes the runtime at `de5775c` and disposes F1–F8. The original source,
+232-case results and artifact hashes below remain historical, not evidence for
+the revised runtime. REQ/TC acceptance and PR draft boundaries remain unchanged.
+
 Human-001 authorized HI-S023 admission and combined specification, proposed
 TC text/code, implementation and verification, stopping at
 `req_impl / generator-001` with [draft PR #84](https://github.com/rushwing/ai-family/pull/84).
